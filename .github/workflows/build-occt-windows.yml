@@ -1,0 +1,138 @@
+name: Build Windows OpenCASCADE
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish the prebuilt archive under"
+        required: true
+        default: "occt-8.0.1-win64"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build OCCT (x64-windows-release)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: vcpkg-occt-x64-windows-release-${{ hashFiles('triplets/x64-windows-release.cmake') }}
+          restore-keys: |
+            vcpkg-occt-x64-windows-release-
+
+      - name: Install OpenCASCADE via vcpkg (Release-only)
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-bincache
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:/vcpkg" }
+          $tripletDir = "${{ github.workspace }}/triplets"
+          $triplet = "x64-windows-release"
+
+          vcpkg install "opencascade:${triplet}" --overlay-triplets="$tripletDir"
+
+      - name: Package prebuilt OCCT archive and SHA-256 checksum
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:/vcpkg" }
+          $installDir = "$vcpkgRoot/installed/x64-windows-release"
+          $distDir = "${{ github.workspace }}/dist"
+          $zipPath = "$distDir/occt-x64-windows-release.zip"
+          $shaPath = "$zipPath.sha256"
+
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+
+          Push-Location $installDir
+          try {
+            if (Get-Command 7z -ErrorAction SilentlyContinue) {
+              7z a -tzip -mx=5 $zipPath bin include lib share
+            } else {
+              tar.exe -a -c -f $zipPath bin include lib share
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  occt-x64-windows-release.zip" | Set-Content -Path $shaPath -NoNewline -Encoding ASCII
+
+          $sizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+          Write-Host "Packaged $zipPath ($sizeMb MB), SHA256=$hash"
+
+      - name: Smoke-test relocatability without vcpkg toolchain
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $zipPath = "${{ github.workspace }}/dist/occt-x64-windows-release.zip"
+          $smokeRoot = "${{ runner.temp }}/occt-smoke"
+          $srcDir = "${{ runner.temp }}/occt-smoke-src"
+          $buildDir = "${{ runner.temp }}/occt-smoke-build"
+
+          if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
+          if (Test-Path $srcDir) { Remove-Item -Recurse -Force $srcDir }
+          if (Test-Path $buildDir) { Remove-Item -Recurse -Force $buildDir }
+
+          New-Item -ItemType Directory -Force -Path $smokeRoot, $srcDir | Out-Null
+
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            7z x $zipPath "-o$smokeRoot" -y | Out-Null
+          } else {
+            tar.exe -xf $zipPath -C $smokeRoot
+          }
+
+          @"
+          cmake_minimum_required(VERSION 3.16)
+          project(occt_smoke LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          find_package(OpenCASCADE REQUIRED)
+          add_executable(occt_smoke main.cpp)
+          target_include_directories(occt_smoke PRIVATE \${OpenCASCADE_INCLUDE_DIR})
+          target_link_libraries(occt_smoke PRIVATE TKernel)
+          "@ | Set-Content -Path "$srcDir/CMakeLists.txt" -Encoding UTF8
+
+          @"
+          #include <Standard_Version.hxx>
+          #include <iostream>
+          int main() {
+            std::cout << OCC_VERSION_COMPLETE << std::endl;
+            return 0;
+          }
+          "@ | Set-Content -Path "$srcDir/main.cpp" -Encoding UTF8
+
+          cmake -S $srcDir -B $buildDir -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$smokeRoot"
+          cmake --build $buildDir --config Release -j
+
+          $env:PATH = "$smokeRoot/bin;$env:PATH"
+          $ver = & "$buildDir/Release/occt_smoke.exe"
+          Write-Host "Smoke test succeeded: OCCT $ver"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || 'occt-8.0.1-win64' }}
+          name: OpenCASCADE ${{ inputs.release_tag || 'occt-8.0.1-win64' }}
+          body: |
+            Prebuilt Windows OpenCASCADE (`x64-windows-release`, MSVC 14.x dynamic CRT, Release-only) packaged from vcpkg (`bin/`, `include/`, `lib/`, `share/`).
+
+            Smoke-tested without `vcpkg.cmake` via standalone `find_package(OpenCASCADE REQUIRED)`.
+          files: |
+            dist/occt-x64-windows-release.zip
+            dist/occt-x64-windows-release.zip.sha256
