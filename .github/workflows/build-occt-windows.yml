@@ -23,8 +23,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache vcpkg binary cache
-        uses: actions/cache@v4
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/vcpkg-bincache
           key: vcpkg-occt-x64-windows-release-${{ hashFiles('triplets/x64-windows-release.cmake') }}
@@ -44,6 +45,13 @@ jobs:
           $triplet = "x64-windows-release"
 
           vcpkg install "opencascade:${triplet}" --overlay-triplets="$tripletDir"
+
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-bincache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
       - name: Package prebuilt OCCT archive and SHA-256 checksum
         run: |
@@ -98,24 +106,24 @@ jobs:
             tar.exe -xf $zipPath -C $smokeRoot
           }
 
-          @"
+          @'
           cmake_minimum_required(VERSION 3.16)
           project(occt_smoke LANGUAGES CXX)
           set(CMAKE_CXX_STANDARD 17)
           find_package(OpenCASCADE REQUIRED)
           add_executable(occt_smoke main.cpp)
-          target_include_directories(occt_smoke PRIVATE \${OpenCASCADE_INCLUDE_DIR})
+          target_include_directories(occt_smoke PRIVATE ${OpenCASCADE_INCLUDE_DIR})
           target_link_libraries(occt_smoke PRIVATE TKernel)
-          "@ | Set-Content -Path "$srcDir/CMakeLists.txt" -Encoding UTF8
+          '@ | Set-Content -Path "$srcDir/CMakeLists.txt" -Encoding UTF8
 
-          @"
+          @'
           #include <Standard_Version.hxx>
           #include <iostream>
           int main() {
             std::cout << OCC_VERSION_COMPLETE << std::endl;
             return 0;
           }
-          "@ | Set-Content -Path "$srcDir/main.cpp" -Encoding UTF8
+          '@ | Set-Content -Path "$srcDir/main.cpp" -Encoding UTF8
 
           cmake -S $srcDir -B $buildDir -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$smokeRoot"
           cmake --build $buildDir --config Release -j
